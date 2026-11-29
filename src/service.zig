@@ -495,9 +495,15 @@ pub fn Service(comptime Meta: type) type {
             };
 
             const entry = switch (method_val) {
-                .integer => |n| self.by_num.get(@intCast(n)) orelse {
-                    const msg = try std.fmt.allocPrint(allocator, "bad request: method not found: {d}", .{n});
-                    return RawResponse.badRequest(msg);
+                .integer => |n| blk: {
+                    if (n < 0 or n > std.math.maxInt(u32)) {
+                        const msg = try std.fmt.allocPrint(allocator, "bad request: method not found: {d}", .{n});
+                        return RawResponse.badRequest(msg);
+                    }
+                    break :blk self.by_num.get(@intCast(n)) orelse {
+                        const msg = try std.fmt.allocPrint(allocator, "bad request: method not found: {d}", .{n});
+                        return RawResponse.badRequest(msg);
+                    };
                 },
                 .string => |name| blk: {
                     const number = self.by_name.get(name) orelse {
@@ -812,8 +818,6 @@ fn percentDecodeQuery(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
             };
             try out.append(allocator, @as(u8, @intCast((hi << 4) | lo)));
             i += 2;
-        } else if (c == '+') {
-            try out.append(allocator, ' ');
         } else {
             try out.append(allocator, c);
         }
@@ -874,4 +878,11 @@ test "Service API addMethod compile guard" {
     comptime {
         compileGuardAddMethod();
     }
+}
+
+test "getPercentDecodedQueryFromUrl preserves literal plus signs" {
+    const alloc = std.testing.allocator;
+    const decoded = try getPercentDecodedQueryFromUrl(alloc, "/api?Foo:123::%22a+b%20c%22");
+    defer alloc.free(decoded);
+    try std.testing.expectEqualStrings("Foo:123::\"a+b c\"", decoded);
 }

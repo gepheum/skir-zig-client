@@ -30,6 +30,11 @@ const readU32Le = decode_utils.readU32Le;
 const readU64Le = decode_utils.readU64Le;
 const decodeNumberBody = decode_utils.decodeNumberBody;
 const decodeNumber = decode_utils.decodeNumber;
+const decodeLength = decode_utils.decodeLength;
+const floatToI64Clamped = decode_utils.floatToI64Clamped;
+const floatToU64Clamped = decode_utils.floatToU64Clamped;
+const floatToI32Clamped = decode_utils.floatToI32Clamped;
+const i64ToI32Clamped = decode_utils.i64ToI32Clamped;
 const encodeUint32 = decode_utils.encodeUint32;
 const writeJsonEscapedString = decode_utils.writeJsonEscapedString;
 
@@ -77,10 +82,12 @@ const BoolAdapter = struct {
     }
 
     pub fn decode(_: Self, _: std.mem.Allocator, input: *[]const u8, _: bool) anyerror!bool {
-        if (input.len == 0) return error.UnexpectedEndOfInput;
-        const b = input.*[0];
-        input.* = input.*[1..];
-        return b != 0;
+        const wire = try readU8(input);
+        return switch (wire) {
+            240 => @as(f32, @bitCast(try readU32Le(input))) != 0.0,
+            241 => @as(f64, @bitCast(try readU64Le(input))) != 0.0,
+            else => (try decodeNumberBody(wire, input)) != 0,
+        };
     }
 
     pub fn typeDescriptor(_: Self) *const TypeDescriptor {
@@ -138,11 +145,15 @@ const Int32Adapter = struct {
 
     pub fn fromJson(_: Self, _: std.mem.Allocator, json: std.json.Value, _: bool) anyerror!i32 {
         return switch (json) {
-            .integer => |n| @intCast(n),
-            .float => |f| @intFromFloat(f),
-            .string => |s| blk: {
-                const f = std.fmt.parseFloat(f64, s) catch break :blk 0;
-                break :blk @intFromFloat(f);
+            .integer => |n| i64ToI32Clamped(n),
+            .float => |f| floatToI32Clamped(@trunc(f)),
+            .number_string, .string => |s| blk: {
+                if (std.fmt.parseInt(i64, s, 10)) |n| {
+                    break :blk i64ToI32Clamped(n);
+                } else |_| {
+                    const f = std.fmt.parseFloat(f64, s) catch break :blk 0;
+                    break :blk floatToI32Clamped(@trunc(f));
+                }
             },
             else => 0,
         };
@@ -155,8 +166,8 @@ const Int32Adapter = struct {
     pub fn decode(_: Self, _: std.mem.Allocator, input: *[]const u8, _: bool) anyerror!i32 {
         const wire = try readU8(input);
         return switch (wire) {
-            240 => @intFromFloat(@round(@as(f32, @bitCast(try readU32Le(input))))),
-            241 => @intFromFloat(@round(@as(f64, @bitCast(try readU64Le(input))))),
+            240 => floatToI32Clamped(@round(@as(f64, @as(f32, @bitCast(try readU32Le(input)))))),
+            241 => floatToI32Clamped(@round(@as(f64, @bitCast(try readU64Le(input))))),
             else => @truncate(try decodeNumberBody(wire, input)),
         };
     }
@@ -204,8 +215,15 @@ const Int64Adapter = struct {
     pub fn fromJson(_: Self, _: std.mem.Allocator, json: std.json.Value, _: bool) anyerror!i64 {
         return switch (json) {
             .integer => |n| n,
-            .float => |f| @intFromFloat(@round(f)),
-            .string => |s| std.fmt.parseInt(i64, s, 10) catch 0,
+            .float => |f| floatToI64Clamped(@round(f)),
+            .number_string, .string => |s| blk: {
+                if (std.fmt.parseInt(i64, s, 10)) |n| {
+                    break :blk n;
+                } else |_| {
+                    const f = std.fmt.parseFloat(f64, s) catch break :blk 0;
+                    break :blk floatToI64Clamped(@round(f));
+                }
+            },
             else => 0,
         };
     }
@@ -264,8 +282,15 @@ const Hash64Adapter = struct {
     pub fn fromJson(_: Self, _: std.mem.Allocator, json: std.json.Value, _: bool) anyerror!u64 {
         return switch (json) {
             .integer => |n| if (n >= 0) @intCast(n) else 0,
-            .float => |f| if (f < 0.0) 0 else @intFromFloat(@round(f)),
-            .string => |s| std.fmt.parseInt(u64, s, 10) catch 0,
+            .float => |f| floatToU64Clamped(@round(f)),
+            .number_string, .string => |s| blk: {
+                if (std.fmt.parseInt(u64, s, 10)) |n| {
+                    break :blk n;
+                } else |_| {
+                    const f = std.fmt.parseFloat(f64, s) catch break :blk 0;
+                    break :blk floatToU64Clamped(@round(f));
+                }
+            },
             else => 0,
         };
     }
@@ -286,7 +311,13 @@ const Hash64Adapter = struct {
     }
 
     pub fn decode(_: Self, _: std.mem.Allocator, input: *[]const u8, _: bool) anyerror!u64 {
-        return @bitCast(try decodeNumber(input));
+        const wire = try readU8(input);
+        return switch (wire) {
+            234 => try readU64Le(input),
+            240 => floatToU64Clamped(@round(@as(f64, @as(f32, @bitCast(try readU32Le(input)))))),
+            241 => floatToU64Clamped(@round(@as(f64, @bitCast(try readU64Le(input))))),
+            else => @bitCast(try decodeNumberBody(wire, input)),
+        };
     }
 
     pub fn typeDescriptor(_: Self) *const TypeDescriptor {
@@ -307,8 +338,8 @@ const max_timestamp_millis: i64 = 8_640_000_000_000_000;
 ///
 /// Uses Howard Hinnant's civil-from-days algorithm.
 /// https://howardhinnant.github.io/date_algorithms.html
-fn millisToIso8601(ms_raw: i64) [24]u8 {
-    const ms = std.math.clamp(ms_raw, min_timestamp_millis, max_timestamp_millis);
+fn millisToIso8601(ms: i64) ?[24]u8 {
+    if (ms < min_timestamp_millis or ms > max_timestamp_millis) return null;
     const millis_part: u32 = @intCast(@mod(ms, 1000));
     const secs = @divFloor(ms, 1000);
     const time_of_day: u32 = @intCast(@mod(secs, 86400));
@@ -327,9 +358,10 @@ fn millisToIso8601(ms_raw: i64) [24]u8 {
     const d = doy - (153 * mp + 2) / 5 + 1;
     const m = if (mp < 10) mp + 3 else mp - 9;
     const y: i64 = if (m <= 2) y_base + 1 else y_base;
+    if (y < 0 or y > 9999) return null;
 
     var buf: [24]u8 = undefined;
-    // Year (4 digits, always positive in the supported range)
+    // Year (4 digits, 0000..9999)
     const y_u = @as(u32, @intCast(y));
     buf[0] = '0' + @as(u8, @intCast(y_u / 1000));
     buf[1] = '0' + @as(u8, @intCast(y_u / 100 % 10));
@@ -377,21 +409,22 @@ const TimestampAdapter = struct {
     pub fn toJson(_: Self, allocator: std.mem.Allocator, input: Timestamp, eol_indent: ?[]const u8, out: *std.ArrayList(u8)) anyerror!void {
         const ms = input.unix_millis;
         if (eol_indent) |eol| {
-            // Readable: {"unix_millis": N, "formatted": "ISO8601"}
+            // Readable: {"unix_millis": N, "formatted": "ISO8601"} (or without "formatted" for out-of-4-digit-year dates)
             var ms_buf: [32]u8 = undefined;
             const ms_str = std.fmt.bufPrint(&ms_buf, "{d}", .{ms}) catch unreachable;
-            const iso = millisToIso8601(ms);
             try out.append(allocator, '{');
             try out.appendSlice(allocator, eol);
             try out.appendSlice(allocator, "  ");
             try out.appendSlice(allocator, "\"unix_millis\": ");
             try out.appendSlice(allocator, ms_str);
-            try out.append(allocator, ',');
-            try out.appendSlice(allocator, eol);
-            try out.appendSlice(allocator, "  ");
-            try out.appendSlice(allocator, "\"formatted\": \"");
-            try out.appendSlice(allocator, &iso);
-            try out.append(allocator, '"');
+            if (millisToIso8601(ms)) |iso| {
+                try out.append(allocator, ',');
+                try out.appendSlice(allocator, eol);
+                try out.appendSlice(allocator, "  ");
+                try out.appendSlice(allocator, "\"formatted\": \"");
+                try out.appendSlice(allocator, &iso);
+                try out.append(allocator, '"');
+            }
             try out.appendSlice(allocator, eol);
             try out.append(allocator, '}');
         } else {
@@ -404,10 +437,14 @@ const TimestampAdapter = struct {
     pub fn fromJson(self: Self, allocator: std.mem.Allocator, json: std.json.Value, keep_unrecognized: bool) anyerror!Timestamp {
         const ms: i64 = switch (json) {
             .integer => |n| n,
-            .float => |f| @intFromFloat(@round(f)),
-            .string => |str| blk: {
-                const f = std.fmt.parseFloat(f64, str) catch break :blk 0;
-                break :blk @intFromFloat(@round(f));
+            .float => |f| floatToI64Clamped(@round(f)),
+            .number_string, .string => |str| blk: {
+                if (std.fmt.parseInt(i64, str, 10)) |n| {
+                    break :blk n;
+                } else |_| {
+                    const f = std.fmt.parseFloat(f64, str) catch break :blk 0;
+                    break :blk floatToI64Clamped(@round(f));
+                }
             },
             .object => |obj| blk: {
                 if (obj.get("unix_millis")) |field| {
@@ -434,8 +471,8 @@ const TimestampAdapter = struct {
     pub fn decode(_: Self, _: std.mem.Allocator, input: *[]const u8, _: bool) anyerror!Timestamp {
         const wire = try readU8(input);
         const ms: i64 = switch (wire) {
-            240 => @intFromFloat(@round(@as(f32, @bitCast(try readU32Le(input))))),
-            241 => @intFromFloat(@round(@as(f64, @bitCast(try readU64Le(input))))),
+            240 => floatToI64Clamped(@round(@as(f64, @as(f32, @bitCast(try readU32Le(input)))))),
+            241 => floatToI64Clamped(@round(@as(f64, @bitCast(try readU64Le(input))))),
             else => try decodeNumberBody(wire, input),
         };
         return Timestamp{ .unix_millis = ms };
@@ -510,11 +547,12 @@ const Float32Adapter = struct {
 
     pub fn decode(_: Self, _: std.mem.Allocator, input: *[]const u8, _: bool) anyerror!f32 {
         const wire = try readU8(input);
-        if (wire == 240) {
-            return @bitCast(try readU32Le(input));
-        } else {
-            return @floatFromInt(try decodeNumberBody(wire, input));
-        }
+        return switch (wire) {
+            234 => @floatFromInt(try readU64Le(input)),
+            240 => @bitCast(try readU32Le(input)),
+            241 => @floatCast(@as(f64, @bitCast(try readU64Le(input)))),
+            else => @floatFromInt(try decodeNumberBody(wire, input)),
+        };
     }
 
     pub fn typeDescriptor(_: Self) *const TypeDescriptor {
@@ -575,11 +613,12 @@ const Float64Adapter = struct {
 
     pub fn decode(_: Self, _: std.mem.Allocator, input: *[]const u8, _: bool) anyerror!f64 {
         const wire = try readU8(input);
-        if (wire == 241) {
-            return @bitCast(try readU64Le(input));
-        } else {
-            return @floatFromInt(try decodeNumberBody(wire, input));
-        }
+        return switch (wire) {
+            234 => @floatFromInt(try readU64Le(input)),
+            240 => @floatCast(@as(f32, @bitCast(try readU32Le(input)))),
+            241 => @bitCast(try readU64Le(input)),
+            else => @floatFromInt(try decodeNumberBody(wire, input)),
+        };
     }
 
     pub fn typeDescriptor(_: Self) *const TypeDescriptor {
@@ -718,11 +757,36 @@ const StringAdapter = struct {
         if (wire == 0 or wire == 242) {
             return allocator.dupe(u8, &.{});
         }
-        const n: usize = @intCast(try decodeNumber(input));
+        if (wire != 243) return error.InvalidWireType;
+        const n = try decodeLength(input);
         if (input.len < n) return error.UnexpectedEndOfInput;
         const raw = input.*[0..n];
         input.* = input.*[n..];
-        return allocator.dupe(u8, raw);
+        if (std.unicode.utf8ValidateSlice(raw)) {
+            return allocator.dupe(u8, raw);
+        }
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        var i: usize = 0;
+        while (i < raw.len) {
+            const seq_len = std.unicode.utf8ByteSequenceLength(raw[i]) catch {
+                try out.appendSlice(allocator, "\xef\xbf\xbd");
+                i += 1;
+                continue;
+            };
+            if (i + seq_len > raw.len) {
+                try out.appendSlice(allocator, "\xef\xbf\xbd");
+                break;
+            }
+            _ = std.unicode.utf8Decode(raw[i .. i + seq_len]) catch {
+                try out.appendSlice(allocator, "\xef\xbf\xbd");
+                i += 1;
+                continue;
+            };
+            try out.appendSlice(allocator, raw[i .. i + seq_len]);
+            i += seq_len;
+        }
+        return out.toOwnedSlice(allocator);
     }
 
     pub fn typeDescriptor(_: Self) *const TypeDescriptor {
@@ -911,7 +975,8 @@ const BytesAdapter = struct {
     pub fn decode(_: Self, allocator: std.mem.Allocator, input: *[]const u8, _: bool) anyerror![]const u8 {
         const wire = try readU8(input);
         if (wire == 0 or wire == 244) return allocator.dupe(u8, &.{});
-        const n: usize = @intCast(try decodeNumber(input));
+        if (wire != 245) return error.InvalidWireType;
+        const n = try decodeLength(input);
         if (input.len < n) return error.UnexpectedEndOfInput;
         const bytes = try allocator.dupe(u8, input.*[0..n]);
         input.* = input.*[n..];
@@ -1175,9 +1240,12 @@ pub fn arraySerializer(comptime inner: anytype) Serializer([]const @TypeOf(inner
             const wire = try readU8(input);
             if (wire == 0 or wire == 246) return alloc.dupe(T, &.{});
             const n: usize = if (wire == 250)
-                @intCast(try decodeNumber(input))
+                try decodeLength(input)
+            else if (wire >= 247 and wire <= 249)
+                @intCast(wire - 246)
             else
-                @intCast(wire - 246);
+                return error.InvalidWireType;
+            if (n > input.*.len) return error.UnexpectedEndOfInput;
             const items = try alloc.alloc(T, n);
             errdefer alloc.free(items);
             for (0..n) |i| items[i] = try ivt.decodeFn(alloc, input, keep);
@@ -1274,9 +1342,12 @@ pub fn keyedArraySerializer(comptime Spec: type, comptime inner: Serializer(Spec
             const wire = try readU8(input);
             if (wire == 0 or wire == 246) return KArr.init(alloc, try alloc.dupe(Value, &.{}));
             const n: usize = if (wire == 250)
-                @intCast(try decodeNumber(input))
+                try decodeLength(input)
+            else if (wire >= 247 and wire <= 249)
+                @intCast(wire - 246)
             else
-                @intCast(wire - 246);
+                return error.InvalidWireType;
+            if (n > input.*.len) return error.UnexpectedEndOfInput;
             const items = try alloc.alloc(Value, n);
             errdefer alloc.free(items);
             for (0..n) |i| items[i] = try ivt.decodeFn(alloc, input, keep);
@@ -1802,19 +1873,19 @@ test "hash64Serializer: typeDescriptor is primitive hash64" {
 // =============================================================================
 
 test "millisToIso8601: epoch" {
-    try std.testing.expectEqualStrings("1970-01-01T00:00:00.000Z", &millisToIso8601(0));
+    try std.testing.expectEqualStrings("1970-01-01T00:00:00.000Z", &(millisToIso8601(0).?));
 }
 
 test "millisToIso8601: known date" {
-    try std.testing.expectEqualStrings("2009-02-13T23:31:30.000Z", &millisToIso8601(1_234_567_890_000));
+    try std.testing.expectEqualStrings("2009-02-13T23:31:30.000Z", &(millisToIso8601(1_234_567_890_000).?));
 }
 
 test "millisToIso8601: milliseconds" {
-    try std.testing.expectEqualStrings("2009-02-13T23:31:30.123Z", &millisToIso8601(1_234_567_890_123));
+    try std.testing.expectEqualStrings("2009-02-13T23:31:30.123Z", &(millisToIso8601(1_234_567_890_123).?));
 }
 
 test "millisToIso8601: negative millis" {
-    try std.testing.expectEqualStrings("1969-12-31T23:59:59.000Z", &millisToIso8601(-1000));
+    try std.testing.expectEqualStrings("1969-12-31T23:59:59.000Z", &(millisToIso8601(-1000).?));
 }
 
 // =============================================================================
@@ -2071,7 +2142,7 @@ const TestIntKeyedSpec = struct {
     pub const Value = i32;
     pub const Key = i32;
 
-    pub fn getGet(v: i32) i32 {
+    pub fn getKey(v: i32) i32 {
         return v;
     }
 

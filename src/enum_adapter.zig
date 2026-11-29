@@ -11,6 +11,10 @@ const readU32Le = decode_utils.readU32Le;
 const readU64Le = decode_utils.readU64Le;
 const decodeNumberBody = decode_utils.decodeNumberBody;
 const decodeNumber = decode_utils.decodeNumber;
+const decodeLength = decode_utils.decodeLength;
+const floatToI64Clamped = decode_utils.floatToI64Clamped;
+const floatToI32Clamped = decode_utils.floatToI32Clamped;
+const i64ToI32Clamped = decode_utils.i64ToI32Clamped;
 const encodeUint32 = decode_utils.encodeUint32;
 
 pub fn EnumAdapter(comptime T: type) type {
@@ -439,17 +443,6 @@ pub fn EnumAdapter(comptime T: type) type {
                     return;
                 }
 
-                if (u.payload_wire) |payload_wire| {
-                    var buf: [64]u8 = undefined;
-                    const n_text = std.fmt.bufPrint(&buf, "{d}", .{u.number}) catch unreachable;
-                    try out.append(allocator, '[');
-                    try out.appendSlice(allocator, n_text);
-                    try out.append(allocator, ',');
-                    try appendUnknownPayloadWireAsDenseJson(allocator, payload_wire, out);
-                    try out.append(allocator, ']');
-                    return;
-                }
-
                 var buf: [64]u8 = undefined;
                 const text = std.fmt.bufPrint(&buf, "{d}", .{u.number}) catch unreachable;
                 try out.appendSlice(allocator, text);
@@ -458,8 +451,8 @@ pub fn EnumAdapter(comptime T: type) type {
 
         pub fn fromJson(self: *const Self, allocator: std.mem.Allocator, json: std.json.Value, keep_unrecognized: bool) anyerror!T {
             return switch (json) {
-                .integer => |n| try self.resolveConstantLookup(allocator, @intCast(n), keep_unrecognized, false),
-                .float => |f| try self.resolveConstantLookup(allocator, @intFromFloat(@round(f)), keep_unrecognized, false),
+                .integer => |n| try self.resolveConstantLookup(allocator, i64ToI32Clamped(n), keep_unrecognized, false),
+                .float => |f| try self.resolveConstantLookup(allocator, floatToI32Clamped(@round(f)), keep_unrecognized, false),
                 .bool => |b| try self.resolveConstantLookup(allocator, if (b) 1 else 0, keep_unrecognized, false),
                 .string => |str| blk: {
                     if (self.name_to_kind_ordinal.get(str)) |ko| {
@@ -477,8 +470,8 @@ pub fn EnumAdapter(comptime T: type) type {
                 .array => |arr| blk: {
                     if (arr.items.len != 2) break :blk T.unknown;
                     const number: i32 = switch (arr.items[0]) {
-                        .integer => |n| @intCast(n),
-                        .float => |f| @intFromFloat(@round(f)),
+                        .integer => |n| i64ToI32Clamped(n),
+                        .float => |f| floatToI32Clamped(@round(f)),
                         else => 0,
                     };
                     break :blk try self.fromNumberAndPayload(allocator, number, arr.items[1], keep_unrecognized);
@@ -507,13 +500,10 @@ pub fn EnumAdapter(comptime T: type) type {
         }
 
         fn fromNumberAndPayload(self: *const Self, allocator: std.mem.Allocator, number: i32, payload: std.json.Value, keep_unrecognized: bool) anyerror!T {
+            if (number == 0) return T.unknown;
             if (self.number_to_entry.get(number)) |any| {
                 return switch (any) {
-                    .removed => if (keep_unrecognized) blk: {
-                        const uv = try allocator.create(unrecognized.UnrecognizedVariant(T));
-                        uv.* = .{ .number = number, .from_wire = false };
-                        break :blk self.wrap_unrecognized(uv);
-                    } else T.unknown,
+                    .removed => T.unknown,
                     .constant => |ko| blk: {
                         if (ko < self.kind_ordinal_to_entry.items.len) {
                             if (self.kind_ordinal_to_entry.items[ko]) |entry| {
@@ -543,13 +533,10 @@ pub fn EnumAdapter(comptime T: type) type {
         }
 
         fn resolveConstantLookup(self: *const Self, allocator: std.mem.Allocator, number: i32, keep_unrecognized: bool, from_wire: bool) anyerror!T {
+            if (number == 0) return T.unknown;
             if (self.number_to_entry.get(number)) |any| {
                 return switch (any) {
-                    .removed => if (keep_unrecognized) blk: {
-                        const uv = try allocator.create(unrecognized.UnrecognizedVariant(T));
-                        uv.* = .{ .number = number, .from_wire = from_wire };
-                        break :blk self.wrap_unrecognized(uv);
-                    } else T.unknown,
+                    .removed => T.unknown,
                     .constant => |ko| blk: {
                         if (ko < self.kind_ordinal_to_entry.items.len) {
                             if (self.kind_ordinal_to_entry.items[ko]) |entry| {
@@ -597,7 +584,7 @@ pub fn EnumAdapter(comptime T: type) type {
             } else if (v >= 232 and v <= 65535) {
                 try out.append(allocator, 232);
                 try out.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u16, @intCast(v))));
-            } else if (v <= std.math.maxInt(i32)) {
+            } else if (v >= 0 and v <= std.math.maxInt(i32)) {
                 try out.append(allocator, 233);
                 try out.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u32, @bitCast(@as(i32, @intCast(v))))));
             } else {
@@ -612,72 +599,6 @@ pub fn EnumAdapter(comptime T: type) type {
             } else {
                 try out.append(allocator, 248);
                 try encodeUint32(@intCast(number), allocator, out);
-            }
-        }
-
-        fn encodeUnknownJsonPayloadValue(allocator: std.mem.Allocator, value: std.json.Value, out: *std.ArrayList(u8)) anyerror!void {
-            switch (value) {
-                .null => try out.append(allocator, 0),
-                .bool => |b| try out.append(allocator, if (b) 1 else 0),
-                .integer => |n| try encodeI64Compat(n, allocator, out),
-                .float => |f| try encodeI64Compat(@intFromFloat(@round(f)), allocator, out),
-                .number_string => |snum| {
-                    if (std.fmt.parseInt(i64, snum, 10)) |n| {
-                        try encodeI64Compat(n, allocator, out);
-                    } else |_| {
-                        if (std.fmt.parseFloat(f64, snum)) |f| {
-                            try encodeI64Compat(@intFromFloat(@round(f)), allocator, out);
-                        } else |_| {
-                            try out.append(allocator, 0);
-                        }
-                    }
-                },
-                .string => |str| {
-                    if (str.len == 0) {
-                        try out.append(allocator, 242);
-                    } else {
-                        try out.append(allocator, 243);
-                        try encodeUint32(@intCast(str.len), allocator, out);
-                        try out.appendSlice(allocator, str);
-                    }
-                },
-                .array => |arr| {
-                    const n = arr.items.len;
-                    if (n == 0) {
-                        try out.append(allocator, 246);
-                    } else if (n <= 3) {
-                        try out.append(allocator, @intCast(246 + n));
-                    } else {
-                        try out.append(allocator, 250);
-                        try encodeUint32(@intCast(n), allocator, out);
-                    }
-                    for (arr.items) |item| {
-                        try encodeUnknownJsonPayloadValue(allocator, item, out);
-                    }
-                },
-                else => try out.append(allocator, 0),
-            }
-        }
-
-        fn encodeUnknownJsonPayloadSnippet(allocator: std.mem.Allocator, payload_json: []const u8, out: *std.ArrayList(u8)) anyerror!void {
-            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload_json, .{});
-            defer parsed.deinit();
-            try encodeUnknownJsonPayloadValue(allocator, parsed.value, out);
-        }
-
-        fn appendUnknownPayloadWireAsDenseJson(allocator: std.mem.Allocator, payload_wire: []const u8, out: *std.ArrayList(u8)) anyerror!void {
-            var input = payload_wire;
-            const wire = try readU8(&input);
-            switch (wire) {
-                0...241 => {
-                    const n = try decodeNumberBody(wire, &input);
-                    var buf: [64]u8 = undefined;
-                    const text = std.fmt.bufPrint(&buf, "{d}", .{n}) catch unreachable;
-                    try out.appendSlice(allocator, text);
-                },
-                242 => try out.appendSlice(allocator, "\"\""),
-                246 => try out.appendSlice(allocator, "[]"),
-                else => try out.append(allocator, '0'),
             }
         }
 
@@ -728,23 +649,24 @@ pub fn EnumAdapter(comptime T: type) type {
             const wire = try readU8(input);
 
             if (wire < 242) {
-                const n: i32 = @intCast(try decodeNumberBody(wire, input));
+                const n = i64ToI32Clamped(try decodeNumberBody(wire, input));
                 return try self.resolveConstantLookup(allocator, n, keep_unrecognized, true);
             }
 
-            const wrapper_number: i32 = if (wire == 248)
-                @intCast(try decodeNumber(input))
-            else if (wire >= 251 and wire <= 254)
+            const wrapper_number: i32 = if (wire == 248) blk: {
+                const len = try decodeLength(input);
+                break :blk if (len > std.math.maxInt(i32)) std.math.maxInt(i32) else @intCast(len);
+            } else if (wire >= 251 and wire <= 254)
                 @as(i32, wire) - 250
             else
-                return T.unknown;
+                return error.InvalidWireType;
 
             if (self.number_to_entry.get(wrapper_number)) |any| {
                 return switch (any) {
                     .wrapper => |ko| blk: {
                         if (ko < self.kind_ordinal_to_entry.items.len) {
                             if (self.kind_ordinal_to_entry.items[ko]) |entry| {
-                                break :blk try entry.wrap_decode_fn(entry.ctx, allocator, input, false);
+                                break :blk try entry.wrap_decode_fn(entry.ctx, allocator, input, keep_unrecognized);
                             }
                         }
                         try skipValue(input);

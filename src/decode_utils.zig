@@ -28,7 +28,7 @@ pub fn readU64Le(input: *[]const u8) error{UnexpectedEndOfInput}!u64 {
     return v;
 }
 
-pub fn decodeNumberBody(wire: u8, input: *[]const u8) error{UnexpectedEndOfInput}!i64 {
+pub fn decodeNumberBody(wire: u8, input: *[]const u8) error{ UnexpectedEndOfInput, InvalidWireType }!i64 {
     return switch (wire) {
         0...231 => @as(i64, wire),
         232 => @as(i64, try readU16Le(input)),
@@ -38,13 +38,54 @@ pub fn decodeNumberBody(wire: u8, input: *[]const u8) error{UnexpectedEndOfInput
         236 => @as(i64, try readU16Le(input)) - 65536,
         237 => @as(i64, @as(i32, @bitCast(try readU32Le(input)))),
         238, 239 => @as(i64, @bitCast(try readU64Le(input))),
-        else => 0,
+        240 => floatToI64Clamped(@round(@as(f64, @as(f32, @bitCast(try readU32Le(input)))))),
+        241 => floatToI64Clamped(@round(@as(f64, @bitCast(try readU64Le(input))))),
+        else => error.InvalidWireType,
     };
 }
 
-pub fn decodeNumber(input: *[]const u8) error{UnexpectedEndOfInput}!i64 {
+pub fn decodeNumber(input: *[]const u8) error{ UnexpectedEndOfInput, InvalidWireType }!i64 {
     const wire = try readU8(input);
     return decodeNumberBody(wire, input);
+}
+
+pub fn decodeLength(input: *[]const u8) error{ UnexpectedEndOfInput, InvalidWireType }!usize {
+    const wire = try readU8(input);
+    return switch (wire) {
+        0...231 => @as(usize, wire),
+        232 => @as(usize, try readU16Le(input)),
+        233 => @as(usize, try readU32Le(input)),
+        else => error.InvalidWireType,
+    };
+}
+
+pub fn floatToI64Clamped(f: f64) i64 {
+    if (std.math.isNan(f)) return 0;
+    const max_f: f64 = @floatFromInt(std.math.maxInt(i64));
+    const min_f: f64 = @floatFromInt(std.math.minInt(i64));
+    if (f >= max_f) return std.math.maxInt(i64);
+    if (f <= min_f) return std.math.minInt(i64);
+    return @intFromFloat(f);
+}
+
+pub fn floatToU64Clamped(f: f64) u64 {
+    if (std.math.isNan(f) or f <= 0.0) return 0;
+    const max_f: f64 = @floatFromInt(std.math.maxInt(u64));
+    if (f >= max_f) return std.math.maxInt(u64);
+    return @intFromFloat(f);
+}
+
+pub fn floatToI32Clamped(f: f64) i32 {
+    if (std.math.isNan(f)) return 0;
+    const max_f: f64 = @floatFromInt(std.math.maxInt(i32));
+    const min_f: f64 = @floatFromInt(std.math.minInt(i32));
+    if (f >= max_f) return std.math.maxInt(i32);
+    if (f <= min_f) return std.math.minInt(i32);
+    return @intFromFloat(f);
+}
+
+pub fn i64ToI32Clamped(n: i64) i32 {
+    return @intCast(std.math.clamp(n, std.math.minInt(i32), std.math.maxInt(i32)));
 }
 
 /// Encodes an `i32` using the skir variable-length wire format.
@@ -109,7 +150,7 @@ pub fn skipValue(input: *[]const u8) anyerror!void {
         },
         242, 244, 246, 255 => {},
         243, 245 => {
-            const n: usize = @intCast(try decodeNumber(input));
+            const n = try decodeLength(input);
             if (input.*.len < n) return error.UnexpectedEndOfInput;
             input.* = input.*[n..];
         },
@@ -118,7 +159,8 @@ pub fn skipValue(input: *[]const u8) anyerror!void {
             for (0..n) |_| try skipValue(input);
         },
         250 => {
-            const n: usize = @intCast(try decodeNumber(input));
+            const n = try decodeLength(input);
+            if (n > input.*.len) return error.UnexpectedEndOfInput;
             for (0..n) |_| try skipValue(input);
         },
         251...254 => try skipValue(input),

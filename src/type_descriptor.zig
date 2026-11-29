@@ -179,6 +179,10 @@ pub const TypeDescriptor = union(enum) {
     struct_record: StructDescriptor,
     /// Descriptor for an enum type.
     enum_record: EnumDescriptor,
+
+    pub fn asJson(self: TypeDescriptor, allocator: std.mem.Allocator) ![]const u8 {
+        return typeDescriptorToJson(allocator, self);
+    }
 };
 
 // =============================================================================
@@ -193,16 +197,14 @@ pub const TypeDescriptor = union(enum) {
 /// This format is intended for tooling/introspection, such as exposing
 /// method request/response shapes in a service endpoint.
 pub fn typeDescriptorToJson(allocator: std.mem.Allocator, td: TypeDescriptor) ![]const u8 {
-    var records_list = std.ArrayList(RecordEntry){};
-    defer records_list.deinit(allocator);
-    var seen = std.StringHashMap(usize).init(allocator);
-    defer seen.deinit();
-
-    try collectRecords(allocator, &td, &records_list, &seen);
-
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
+
+    var records_list = std.ArrayList(RecordEntry){};
+    var seen = std.StringHashMap(usize).init(a);
+
+    try collectRecords(a, &td, &records_list, &seen);
 
     var root = std.json.ObjectMap.init(a);
     try root.put("type", try typeSignatureToValue(a, td));
@@ -219,13 +221,6 @@ pub fn typeDescriptorToJson(allocator: std.mem.Allocator, td: TypeDescriptor) ![
 const RecordEntry = union(enum) {
     struct_record: *const StructDescriptor,
     enum_record: *const EnumDescriptor,
-
-    fn recordId(self: RecordEntry) []const u8 {
-        return switch (self) {
-            .struct_record => |s| s.qualified_name,
-            .enum_record => |e| e.qualified_name,
-        };
-    }
 };
 
 fn collectRecords(
@@ -239,7 +234,7 @@ fn collectRecords(
         .optional => |inner| try collectRecords(allocator, inner, list, seen),
         .array => |arr| try collectRecords(allocator, arr.item_type, list, seen),
         .struct_record => |*s| {
-            const rid = s.qualified_name;
+            const rid = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ s.module_path, s.qualified_name });
             if (seen.get(rid)) |idx| {
                 const existing = list.items[idx];
                 switch (existing) {
@@ -265,7 +260,7 @@ fn collectRecords(
             }
         },
         .enum_record => |*e| {
-            const rid = e.qualified_name;
+            const rid = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ e.module_path, e.qualified_name });
             if (seen.get(rid)) |idx| {
                 const existing = list.items[idx];
                 switch (existing) {
@@ -429,6 +424,7 @@ pub fn typeDescriptorFromJson(allocator: std.mem.Allocator, json_code: []const u
 }
 
 fn parseTypeDescriptorFromValue(allocator: std.mem.Allocator, root: std.json.Value) !TypeDescriptor {
+    if (root != .object) return error.InvalidTypeDescriptor;
     // ── Pass 1: allocate record skeletons ─────────────────────────────────────
     var record_map = std.StringHashMap(ParsedRecord).init(allocator);
     defer {
@@ -443,7 +439,9 @@ fn parseTypeDescriptorFromValue(allocator: std.mem.Allocator, root: std.json.Val
     }
 
     if (root.object.get("records")) |recs_val| {
+        if (recs_val != .array) return error.InvalidTypeDescriptor;
         for (recs_val.array.items) |rec| {
+            if (rec != .object) return error.InvalidTypeDescriptor;
             const kind = getJsonStr(rec, "kind");
             const id_str = getJsonStr(rec, "id");
             const doc = try allocator.dupe(u8, getJsonStr(rec, "doc"));
@@ -462,8 +460,14 @@ fn parseTypeDescriptorFromValue(allocator: std.mem.Allocator, root: std.json.Val
             errdefer allocator.free(removed_numbers);
 
             const fields_or_variants: ?[]const std.json.Value = blk: {
-                if (rec.object.get("fields")) |fv| break :blk fv.array.items;
-                if (rec.object.get("variants")) |vv| break :blk vv.array.items;
+                if (rec.object.get("fields")) |fv| {
+                    if (fv != .array) return error.InvalidTypeDescriptor;
+                    break :blk fv.array.items;
+                }
+                if (rec.object.get("variants")) |vv| {
+                    if (vv != .array) return error.InvalidTypeDescriptor;
+                    break :blk vv.array.items;
+                }
                 break :blk null;
             };
 
@@ -548,6 +552,7 @@ fn parseTypeDescriptorFromValue(allocator: std.mem.Allocator, root: std.json.Val
                 var fields = try allocator.alloc(StructField, rec.raw_items.items.len);
                 errdefer allocator.free(fields);
                 for (rec.raw_items.items, 0..) |fv, i| {
+                    if (fv != .object) return error.InvalidTypeDescriptor;
                     const fname = try allocator.dupe(u8, getJsonStr(fv, "name"));
                     errdefer allocator.free(fname);
                     const fnum = getJsonI32(fv, "number");
@@ -572,6 +577,7 @@ fn parseTypeDescriptorFromValue(allocator: std.mem.Allocator, root: std.json.Val
                 var variants = try allocator.alloc(EnumVariant, rec.raw_items.items.len);
                 errdefer allocator.free(variants);
                 for (rec.raw_items.items, 0..) |vv, i| {
+                    if (vv != .object) return error.InvalidTypeDescriptor;
                     const vname = try allocator.dupe(u8, getJsonStr(vv, "name"));
                     errdefer allocator.free(vname);
                     const vnum = getJsonI32(vv, "number");
@@ -635,11 +641,13 @@ fn parseTypeSignature(
     _: std.mem.Allocator,
     v: std.json.Value,
     record_map: *const std.StringHashMap(ParsedRecord),
-) error{ OutOfMemory, UnknownPrimitive, UnknownTypeKind, UnknownRecordId, MissingValue, ArrayMissingItem, MalformedRecordId }!TypeDescriptor {
+) error{ OutOfMemory, UnknownPrimitive, UnknownTypeKind, UnknownRecordId, MissingValue, ArrayMissingItem, MalformedRecordId, InvalidTypeDescriptor }!TypeDescriptor {
+    if (v != .object) return error.InvalidTypeDescriptor;
     const kind = getJsonStr(v, "kind");
     const val = v.object.get("value") orelse return error.MissingValue;
 
     if (std.mem.eql(u8, kind, "primitive")) {
+        if (val != .string) return error.InvalidTypeDescriptor;
         const s = val.string;
         const p = PrimitiveType.fromStr(s) orelse return error.UnknownPrimitive;
         return TypeDescriptor{ .primitive = p };
@@ -648,17 +656,20 @@ fn parseTypeSignature(
         inner_ptr.* = try parseTypeSignature(allocator, allocator, val, record_map);
         return TypeDescriptor{ .optional = inner_ptr };
     } else if (std.mem.eql(u8, kind, "array")) {
+        if (val != .object) return error.InvalidTypeDescriptor;
         const item_val = val.object.get("item") orelse return error.ArrayMissingItem;
         const item_ptr = try allocator.create(TypeDescriptor);
         item_ptr.* = try parseTypeSignature(allocator, allocator, item_val, record_map);
         const key_extractor = blk: {
             if (val.object.get("key_extractor")) |ke| {
+                if (ke != .string) return error.InvalidTypeDescriptor;
                 break :blk try allocator.dupe(u8, ke.string);
             }
             break :blk try allocator.dupe(u8, "");
         };
         return TypeDescriptor{ .array = .{ .item_type = item_ptr, .key_extractor = key_extractor } };
     } else if (std.mem.eql(u8, kind, "record")) {
+        if (val != .string) return error.InvalidTypeDescriptor;
         const record_id = val.string;
         const rec = record_map.get(record_id) orelse return error.UnknownRecordId;
         // Return a minimal struct/enum descriptor without fields — they will be
@@ -691,11 +702,13 @@ fn parseTypeSignatureResolved(
     struct_fields_map: *const std.StringHashMap([]StructField),
     enum_variants_map: *const std.StringHashMap([]EnumVariant),
     resolving: *std.StringHashMap(void),
-) error{ OutOfMemory, UnknownPrimitive, UnknownTypeKind, UnknownRecordId, MissingValue, ArrayMissingItem, MalformedRecordId, FieldMissingType }!TypeDescriptor {
+) error{ OutOfMemory, UnknownPrimitive, UnknownTypeKind, UnknownRecordId, MissingValue, ArrayMissingItem, MalformedRecordId, FieldMissingType, InvalidTypeDescriptor }!TypeDescriptor {
+    if (v != .object) return error.InvalidTypeDescriptor;
     const kind = getJsonStr(v, "kind");
     const val = v.object.get("value") orelse return error.MissingValue;
 
     if (std.mem.eql(u8, kind, "primitive")) {
+        if (val != .string) return error.InvalidTypeDescriptor;
         const p = PrimitiveType.fromStr(val.string) orelse return error.UnknownPrimitive;
         return TypeDescriptor{ .primitive = p };
     } else if (std.mem.eql(u8, kind, "optional")) {
@@ -703,15 +716,20 @@ fn parseTypeSignatureResolved(
         inner_ptr.* = try parseTypeSignatureResolved(allocator, val, record_map, struct_fields_map, enum_variants_map, resolving);
         return TypeDescriptor{ .optional = inner_ptr };
     } else if (std.mem.eql(u8, kind, "array")) {
+        if (val != .object) return error.InvalidTypeDescriptor;
         const item_val = val.object.get("item") orelse return error.ArrayMissingItem;
         const item_ptr = try allocator.create(TypeDescriptor);
         item_ptr.* = try parseTypeSignatureResolved(allocator, item_val, record_map, struct_fields_map, enum_variants_map, resolving);
         const key_extractor = blk: {
-            if (val.object.get("key_extractor")) |ke| break :blk try allocator.dupe(u8, ke.string);
+            if (val.object.get("key_extractor")) |ke| {
+                if (ke != .string) return error.InvalidTypeDescriptor;
+                break :blk try allocator.dupe(u8, ke.string);
+            }
             break :blk try allocator.dupe(u8, "");
         };
         return TypeDescriptor{ .array = .{ .item_type = item_ptr, .key_extractor = key_extractor } };
     } else if (std.mem.eql(u8, kind, "record")) {
+        if (val != .string) return error.InvalidTypeDescriptor;
         const record_id = val.string;
         const rec = record_map.get(record_id) orelse return error.UnknownRecordId;
         if (resolving.contains(record_id)) {
@@ -813,7 +831,7 @@ fn resolveResolvedTypeDescriptor(
     struct_fields_map: *const std.StringHashMap([]StructField),
     enum_variants_map: *const std.StringHashMap([]EnumVariant),
     resolving: *std.StringHashMap(void),
-) error{ OutOfMemory, UnknownPrimitive, UnknownTypeKind, UnknownRecordId, MissingValue, ArrayMissingItem, MalformedRecordId, FieldMissingType }!TypeDescriptor {
+) error{ OutOfMemory, UnknownPrimitive, UnknownTypeKind, UnknownRecordId, MissingValue, ArrayMissingItem, MalformedRecordId, FieldMissingType, InvalidTypeDescriptor }!TypeDescriptor {
     switch (td) {
         .primitive => return td,
         .optional => |inner| {
@@ -844,10 +862,16 @@ fn resolveResolvedTypeDescriptor(
 }
 
 fn parseRemovedNumbers(allocator: std.mem.Allocator, rec: std.json.Value) ![]const i32 {
+    if (rec != .object) return error.InvalidTypeDescriptor;
     if (rec.object.get("removed_numbers")) |rn| {
+        if (rn != .array) return error.InvalidTypeDescriptor;
         const arr = rn.array.items;
         const nums = try allocator.alloc(i32, arr.len);
+        errdefer allocator.free(nums);
         for (arr, 0..) |item, i| {
+            if (item != .integer or item.integer < std.math.minInt(i32) or item.integer > std.math.maxInt(i32)) {
+                return error.InvalidTypeDescriptor;
+            }
             nums[i] = @intCast(item.integer);
         }
         return nums;
@@ -856,6 +880,7 @@ fn parseRemovedNumbers(allocator: std.mem.Allocator, rec: std.json.Value) ![]con
 }
 
 fn getJsonStr(v: std.json.Value, key: []const u8) []const u8 {
+    if (v != .object) return "";
     if (v.object.get(key)) |val| {
         if (val == .string) return val.string;
     }
@@ -863,8 +888,69 @@ fn getJsonStr(v: std.json.Value, key: []const u8) []const u8 {
 }
 
 fn getJsonI32(v: std.json.Value, key: []const u8) i32 {
+    if (v != .object) return 0;
     if (v.object.get(key)) |val| {
-        if (val == .integer) return @intCast(val.integer);
+        if (val == .integer and val.integer >= std.math.minInt(i32) and val.integer <= std.math.maxInt(i32)) {
+            return @intCast(val.integer);
+        }
     }
     return 0;
+}
+
+test "typeDescriptorToJson deduplicates records by module_path:qualified_name" {
+    const alloc = std.testing.allocator;
+    const struct_td_a: TypeDescriptor = .{
+        .struct_record = .{
+            .name = "User",
+            .qualified_name = "User",
+            .module_path = "mod_a.skir",
+            .fields = &.{},
+        },
+    };
+    const struct_td_b: TypeDescriptor = .{
+        .struct_record = .{
+            .name = "User",
+            .qualified_name = "User",
+            .module_path = "mod_b.skir",
+            .fields = &.{},
+        },
+    };
+    const enum_td_a: TypeDescriptor = .{
+        .enum_record = .{
+            .name = "Status",
+            .qualified_name = "Status",
+            .module_path = "mod_a.skir",
+            .variants = &.{},
+        },
+    };
+    const enum_td_b: TypeDescriptor = .{
+        .enum_record = .{
+            .name = "Status",
+            .qualified_name = "Status",
+            .module_path = "mod_b.skir",
+            .variants = &.{},
+        },
+    };
+    const fields = [_]StructField{
+        .{ .name = "u1", .number = 0, .field_type = &struct_td_a },
+        .{ .name = "u2", .number = 1, .field_type = &struct_td_b },
+        .{ .name = "s1", .number = 2, .field_type = &enum_td_a },
+        .{ .name = "s2", .number = 3, .field_type = &enum_td_b },
+    };
+    const holder_td: TypeDescriptor = .{
+        .struct_record = .{
+            .name = "Holder",
+            .qualified_name = "Holder",
+            .module_path = "holder.skir",
+            .fields = &fields,
+        },
+    };
+
+    const json = try typeDescriptorToJson(alloc, holder_td);
+    defer alloc.free(json);
+
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"id\": \"mod_a.skir:User\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"id\": \"mod_b.skir:User\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"id\": \"mod_a.skir:Status\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"id\": \"mod_b.skir:Status\"") != null);
 }
